@@ -170,6 +170,8 @@ env:
   KUBELINTER_SHA256: "1a6d8419b11971372971fdbc22682b684ebfb7cf1c39591662d1b6ca736c41df" # kube-linter-linux.tar.gz
   SQUAWK_VERSION: "2.76.0"
   SQUAWK_SHA256: "c69a8e08f32e27a522cb7bacacda682377ea61ec39ff517a4ed795438551fc80" # squawk-linux-x64
+  FLUX_VERSION: "2.10.2"
+  FLUX_SHA256: "bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544" # flux_2.10.2_linux_amd64.tar.gz
   # Package-manager pinned versions (verified via Go sumdb / npm / PyPI exact version pinning):
   DEADCODE_VERSION: "v0.54.0"
   KNIP_VERSION: "6.57.0"
@@ -766,6 +768,17 @@ jobs:
           RUN_URL: ${{ steps.meta.outputs.run_url }}
         run: |
           set -euo pipefail
+          mkdir -p .audit-bin
+          if ! command -v flux >/dev/null 2>&1; then
+            FLUX_ARCHIVE="/tmp/flux_${FLUX_VERSION}_linux_amd64.tar.gz"
+            curl -fsSL -o "$FLUX_ARCHIVE" \
+              "https://github.com/fluxcd/flux2/releases/download/v${FLUX_VERSION}/flux_${FLUX_VERSION}_linux_amd64.tar.gz"
+            echo "${FLUX_SHA256}  ${FLUX_ARCHIVE}" | sha256sum -c -
+            tar -xzf "$FLUX_ARCHIVE" -C .audit-bin flux
+            chmod +x .audit-bin/flux
+            rm -f "$FLUX_ARCHIVE"
+          fi
+          export PATH="$(pwd)/.audit-bin:${PATH}"
           python3 -m pip install --quiet "flux-local==${FLUX_LOCAL_VERSION}"
           RC=0
           if python3 - <<'PY'
@@ -811,6 +824,8 @@ jobs:
               if proc.returncode == 0:
                   continue
               failed_targets.append(target)
+              print(f"=== {target} failed (rc={proc.returncode}) ===")
+              print(proc.stdout[-2000:])
               cleaned = [
                   ln.strip()
                   for ln in proc.stdout.splitlines()
