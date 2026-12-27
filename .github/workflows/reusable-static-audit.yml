@@ -767,24 +767,77 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --quiet "flux-local==${FLUX_LOCAL_VERSION}"
-          FLUX_PATH="."
-          if [[ -d environments/clusters ]]; then
-            FLUX_PATH="environments/clusters"
-          fi
-          if flux-local test --enable-helm --all-namespaces --path "$FLUX_PATH" > .audit-out/flux-local.log 2>&1; then
-            echo '{"errors":[]}' > .audit-out/flux-local.json
-            python3 .audit-bin/record-status.py flux-local "ok" "" "$RUN_URL"
-          else
-            python3 - <<'PY'
-          import json, pathlib
-          log_text = pathlib.Path(".audit-out/flux-local.log").read_text(encoding="utf-8", errors="replace")
-          lines = [ln.strip() for ln in log_text.splitlines() if ln.strip()][-20:]
+          RC=0
+          if python3 - <<'PY'
+          import json, pathlib, re, subprocess
+
+          clusters_root = pathlib.Path("environments/clusters")
+          if clusters_root.is_dir():
+              targets = sorted(
+                  str(d)
+                  for d in clusters_root.iterdir()
+                  if d.is_dir() and ((d / "kustomization.yaml").is_file() or (d / "kustomization.yml").is_file())
+              )
+              if not targets:
+                  targets = [str(clusters_root)]
+          else:
+              targets = ["."]
+
+          NOISE_RE = re.compile(
+              r"(^=+\s+.*\s+=+$|PytestDeprecationWarning|pytest_asyncio/plugin\.py|"
+              r"The event loop scope for asynchronous fixtures|"
+              r"warnings\.warn\(PytestDeprecationWarning|"
+              r"no tests ran in \d|\bpassed in \d|collected \d+ items?|"
+              r"^platform |^rootdir:|^plugins:|^cachedir:)"
+          )
+          ERROR_RE = re.compile(
+              r"(^ERROR\b|^FAILED\b|^E\s{2,}|^Traceback\b|FluxException|"
+              r"Detected multiple Fluxtomizations|kustomize build failed|helm template failed)"
+          )
+
+          errors = []
+          failed_targets = []
+          log_chunks = []
+
+          for target in targets:
+              proc = subprocess.run(
+                  ["flux-local", "test", "--enable-helm", "--all-namespaces", "--path", target],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  errors="replace",
+              )
+              log_chunks.append(f"=== {target} (rc={proc.returncode}) ===\n{proc.stdout}")
+              if proc.returncode == 0:
+                  continue
+              failed_targets.append(target)
+              cleaned = [
+                  ln.strip()
+                  for ln in proc.stdout.splitlines()
+                  if ln.strip() and not NOISE_RE.search(ln.strip())
+              ]
+              matched = [ln for ln in cleaned if ERROR_RE.search(ln)]
+              selected = (matched or cleaned[-5:] or [f"exited with code {proc.returncode}"])[:20]
+              for ln in selected:
+                  errors.append({"rule": "flux-local-test", "message": f"[{target}] {ln}"})
+
+          pathlib.Path(".audit-out/flux-local.log").write_text("\n".join(log_chunks), encoding="utf-8")
           pathlib.Path(".audit-out/flux-local.json").write_text(
-              json.dumps({"errors": [{"rule": "flux-local-test", "message": ln} for ln in lines]}, indent=2) + "\n",
+              json.dumps({"errors": errors}, indent=2) + "\n",
               encoding="utf-8",
           )
+          if failed_targets:
+              raise SystemExit(len(failed_targets))
           PY
-            python3 .audit-bin/record-status.py flux-local "failed" "flux-local test reported errors" "$RUN_URL"
+          then
+            RC=0
+          else
+            RC=$?
+          fi
+          if [[ "$RC" -eq 0 ]]; then
+            python3 .audit-bin/record-status.py flux-local "ok" "" "$RUN_URL"
+          else
+            python3 .audit-bin/record-status.py flux-local "failed" "flux-local test reported errors in ${RC} cluster(s)" "$RUN_URL"
           fi
 
       - name: Record flux-local failure
