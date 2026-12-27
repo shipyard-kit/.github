@@ -83,6 +83,11 @@ on:
         required: false
         type: boolean
         default: false
+      flux_local_enable_helm:
+        description: "Pass --enable-helm to flux-local test (requires Helm/OCI chart access and semver refs)"
+        required: false
+        type: boolean
+        default: false
       enable_db_readonly:
         description: "Run read-only PostgreSQL metadata snapshot (requires db_readonly_dsn secret)"
         required: false
@@ -766,6 +771,7 @@ jobs:
         continue-on-error: true
         env:
           RUN_URL: ${{ steps.meta.outputs.run_url }}
+          FLUX_LOCAL_ENABLE_HELM: ${{ inputs.flux_local_enable_helm }}
         run: |
           set -euo pipefail
           mkdir -p .audit-bin
@@ -782,7 +788,7 @@ jobs:
           python3 -m pip install --quiet "flux-local==${FLUX_LOCAL_VERSION}"
           RC=0
           if python3 - <<'PY'
-          import json, pathlib, re, subprocess
+          import json, os, pathlib, re, subprocess
 
           clusters_root = pathlib.Path("environments/clusters")
           if clusters_root.is_dir():
@@ -813,8 +819,11 @@ jobs:
           log_chunks = []
 
           for target in targets:
+              cmd = ["flux-local", "test", "--all-namespaces", "--path", target]
+              if os.environ.get("FLUX_LOCAL_ENABLE_HELM", "").lower() == "true":
+                  cmd.insert(2, "--enable-helm")
               proc = subprocess.run(
-                  ["flux-local", "test", "--enable-helm", "--all-namespaces", "--path", target],
+                  cmd,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT,
                   text=True,
