@@ -519,68 +519,11 @@ jobs:
             dart pub global activate dart_code_linter "${DART_CODE_LINTER_VERSION}"
             DCL_CMD=(dart pub global run dart_code_linter:metrics)
           fi
-          (cd "$FLUTTER_DIR" && "${DCL_CMD[@]}" analyze lib --reporter=json --no-fatal-style --no-fatal-warnings --no-fatal-found) > "$OUT_ANALYZE" || true
-          (cd "$FLUTTER_DIR" && "${DCL_CMD[@]}" check-unused-files lib --reporter=json --no-fatal-unused) > "$OUT_UNUSED" || true
-          OUT_ANALYZE="$OUT_ANALYZE" OUT_UNUSED="$OUT_UNUSED" OUT_FILE="$OUT_FILE" FLUTTER_DIR="$FLUTTER_DIR" python3 - <<'PY'
-          import json, os, pathlib
-
-          def norm_prefix(rel_path: str, prefix: str) -> str:
-              p = str(rel_path or "").strip().replace("\\", "/")
-              while p.startswith("./"):
-                  p = p[2:]
-              pref = prefix.strip().replace("\\", "/").strip("/")
-              if pref in ("", "."):
-                  return p
-              return f"{pref}/{p}" if p else pref
-
-          def load_obj(path_str: str) -> dict:
-              raw = pathlib.Path(path_str).read_text(encoding="utf-8", errors="replace").strip()
-              if not raw:
-                  return {}
-              try:
-                  obj = json.loads(raw)
-                  return obj if isinstance(obj, dict) else {}
-              except json.JSONDecodeError:
-                  for line in reversed(raw.splitlines()):
-                      s = line.strip()
-                      if s.startswith("{"):
-                          try:
-                              obj = json.loads(s)
-                              if isinstance(obj, dict):
-                                  return obj
-                          except json.JSONDecodeError:
-                              continue
-                  return {}
-
-          flutter_dir = os.environ.get("FLUTTER_DIR", ".")
-          analyze_obj = load_obj(os.environ["OUT_ANALYZE"])
-          unused_obj = load_obj(os.environ["OUT_UNUSED"])
-          records = []
-          for rec in analyze_obj.get("records") or []:
-              if isinstance(rec, dict):
-                  rec = dict(rec)
-                  if rec.get("path"):
-                      rec["path"] = norm_prefix(rec["path"], flutter_dir)
-                  records.append(rec)
-          unused_files = []
-          for uf in unused_obj.get("unusedFiles") or []:
-              if isinstance(uf, dict):
-                  uf = dict(uf)
-                  if uf.get("path"):
-                      uf["path"] = norm_prefix(uf["path"], flutter_dir)
-                  unused_files.append(uf)
-              elif isinstance(uf, str) and uf.strip():
-                  unused_files.append({"path": norm_prefix(uf, flutter_dir)})
-          merged = {
-              "formatVersion": analyze_obj.get("formatVersion") or unused_obj.get("formatVersion") or 1,
-              "records": records,
-              "unusedFiles": unused_files,
-          }
-          pathlib.Path(os.environ["OUT_FILE"]).write_text(
-              json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8",
-          )
-          PY
+          # Preserve errors and propagate execution failures; do not turn a failed
+          # command or malformed report into an empty successful result.
+          (cd "$FLUTTER_DIR" && "${DCL_CMD[@]}" analyze lib --reporter=json --no-congratulate --no-fatal-style --no-fatal-performance --no-fatal-warnings) > "$OUT_ANALYZE" 2> .audit-out/dcl-analyze.stderr
+          (cd "$FLUTTER_DIR" && "${DCL_CMD[@]}" check-unused-files lib --reporter=json --no-congratulate --no-fatal-unused) > "$OUT_UNUSED" 2> .audit-out/dcl-unused.stderr
+          python3 .audit-tooling/static-analysis/scripts/merge_dart_linter_reports.py "$OUT_ANALYZE" "$OUT_UNUSED" "$OUT_FILE" --prefix "$FLUTTER_DIR"
           python3 .audit-bin/record-status.py dart-code-linter "ok" "" "$RUN_URL"
 
       - name: Record dart_code_linter failure
@@ -598,7 +541,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .audit-out/jscpd
-          npx --yes "jscpd@${JSCPD_VERSION}" --reporters json --output .audit-out/jscpd --min-lines 10 --min-tokens 50 --ignore "**/node_modules/**,**/.next/**,**/dist/**,**/out/**,**/build/**,**/.audit-tooling/**,**/.audit-out/**,**/.audit-bin/**,**/coverage/**,**/vendor/**,**/ephemeral/.plugin_symlinks/**,**/*.g.dart" .
+          npx --yes "jscpd@${JSCPD_VERSION}" --reporters json --output .audit-out/jscpd --min-lines 10 --min-tokens 50 --ignore "**/node_modules/**,**/.next/**,**/dist/**,**/out/**,**/build/**,**/.audit-tooling/**,**/.audit-out/**,**/.audit-bin/**,**/coverage/**,**/vendor/**,**/ephemeral/.plugin_symlinks/**,**/.dart_tool/**,**/.symlinks/**,**/Pods/**,**/*.g.dart,**/*.freezed.dart" .
           if [[ -f .audit-out/jscpd/jscpd-report.json ]]; then
             cp .audit-out/jscpd/jscpd-report.json .audit-out/jscpd.json
           fi
@@ -1012,6 +955,11 @@ jobs:
             .audit-out/weekly-report.md
             .audit-out/baseline.json
             .audit-out/status.json
+            .audit-out/dcl-analyze.raw
+            .audit-out/dcl-unused.raw
+            .audit-out/dcl-analyze.stderr
+            .audit-out/dcl-unused.stderr
+            .audit-out/dart-code-linter.json
           retention-days: 90
           if-no-files-found: error
 
