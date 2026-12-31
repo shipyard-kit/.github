@@ -33,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      deadcode_packages:
+        description: "Whitespace-separated relative Go package patterns for deadcode (default ./...)"
+        required: false
+        type: string
+        default: "./..."
       enable_golangci:
         description: "Run golangci-lint (analyze-only JSON report)"
         required: false
@@ -352,6 +357,7 @@ jobs:
         continue-on-error: true
         env:
           RUN_URL: ${{ steps.meta.outputs.run_url }}
+          INPUT_DEADCODE_PACKAGES: ${{ inputs.deadcode_packages }}
         run: |
           set -euo pipefail
           if [[ ! -f go.mod ]]; then
@@ -359,16 +365,18 @@ jobs:
             python3 .audit-bin/record-status.py deadcode-test "skipped (n/a)" "go.mod not found" "$RUN_URL"
             exit 0
           fi
+          python3 .audit-tooling/static-analysis/scripts/validate_go_packages.py "$INPUT_DEADCODE_PACKAGES" > .audit-out/deadcode-packages.txt
+          mapfile -t DEADCODE_PACKAGES < .audit-out/deadcode-packages.txt
           go install "golang.org/x/tools/cmd/deadcode@${DEADCODE_VERSION}"
           DEADCODE_BIN="$(go env GOPATH)/bin/deadcode"
           STATUS_MAIN="ok"
-          if "$DEADCODE_BIN" -json ./... > .audit-out/deadcode.json; then
+          if "$DEADCODE_BIN" -json -- "${DEADCODE_PACKAGES[@]}" > .audit-out/deadcode.json; then
             python3 .audit-bin/record-status.py deadcode "ok" "" "$RUN_URL"
           else
             STATUS_MAIN="failed"
             python3 .audit-bin/record-status.py deadcode "failed" "deadcode exited non-zero" "$RUN_URL"
           fi
-          if "$DEADCODE_BIN" -test -json ./... > .audit-out/deadcode-test.json; then
+          if "$DEADCODE_BIN" -test -json -- "${DEADCODE_PACKAGES[@]}" > .audit-out/deadcode-test.json; then
             python3 .audit-bin/record-status.py deadcode-test "ok" "" "$RUN_URL"
           else
             python3 .audit-bin/record-status.py deadcode-test "failed" "deadcode -test exited non-zero" "$RUN_URL"
