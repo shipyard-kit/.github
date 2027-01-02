@@ -1,18 +1,26 @@
-# Mode A Elastic Cloud Run Canary Orphan Fallback Reaper Workflow Template.
-# Copy to `.github/workflows/canary-offload-reaper.yml` in the orchestrating repository.
+# Mode A Elastic Cloud Run + Artifact Registry Canary Orphan Fallback Reaper.
+# Live copy: `.github/workflows/canary-offload-reaper.yml`
+# Template:  `static-analysis/templates/workflows/canary-offload-reaper.yml`
 #
 # Safety guarantees:
 # - Default-safe `dry_run: true` for manual dispatches AND scheduled runs until
 #   `vars.ENABLE_CANARY_OFFLOAD_REAPER_APPLY == 'true'` is explicitly configured.
-# - Scans ONLY Cloud Run services in the target project/region carrying BOTH:
+# - Cloud Run sweep scans ONLY services in the target project/region carrying BOTH:
 #   1. label `managed-by=canary-offloader`
 #   2. service name prefix `canary-`
-# - Deletes ONLY when:
-#   - `ttl-expires-at` is a valid Unix-epoch integer AND `now_epoch >= ttl-expires-at`, OR
-#   - `ttl-expires-at` is missing/invalid AND `createTime + hard_ceiling_minutes (90m) < now`.
-# - Hard ceiling default: `90` minutes (handles crashed runs or malformed TTL labels).
-# - Pairs with `.github/workflows/reusable-canary-offload.yml` and service-level
-#   reapers (e.g. `shipyard-kit/billing-service` `scripts/cloudrun-canary-ttl-reaper.py`).
+# - Unconditional 60-minute (1 hour) hard ceiling:
+#   - Cloud Run: deleted if `force_immediate` (with exact `service_filter`), OR
+#     `ttl-expires-at` is valid and `now_epoch >= ttl-expires-at`, OR
+#     `createTime + hard_ceiling_minutes <= now` (UNCONDITIONALLY, even if
+#     `ttl-expires-at` is in the future or invalid).
+#   - Artifact Registry: scans ONLY `<region>-docker.pkg.dev/<project>/<repo>/`
+#     and deletes any version carrying a `canary-*` tag (or untagged) once
+#     `(updateTime || createTime) + hard_ceiling_minutes <= now` (or matching
+#     `service_filter` when `force_immediate=true`).
+# - Hard ceiling bounds: strictly 1..60 minutes (default `60`).
+# - Pairs with `.github/workflows/reusable-canary-offload.yml`, service-level
+#   reapers (e.g. `shipyard-kit/billing-service` `scripts/cloudrun-canary-ttl-reaper.py`),
+#   and the GCP-native `3600s` Artifact Registry cleanup policy on `serverless`.
 # - Uses verified 40-hex SHA-pinned actions matching `.github/workflows/` in this repo.
 # - Zero hardcoded secrets or long-lived service account keys (WIF only).
 
@@ -20,12 +28,12 @@ name: Canary Offload TTL Orphan Reaper
 
 on:
   schedule:
-    # Every 15 minutes fallback sweep for expired or orphaned Mode A canary services.
+    # Every 15 minutes fallback sweep for expired or orphaned Mode A canary resources.
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Plan-only mode (true by default; set false only to delete expired canary-* services)"
+        description: "Plan-only mode (true by default; set false only to delete expired canary resources)"
         required: false
         type: boolean
         default: true
@@ -33,17 +41,22 @@ on:
         description: "Target GCP project ID"
         required: false
         type: string
-        default: "xworktech"
+        default: "xworktech-canary"
       gcp_region:
         description: "Target GCP region"
         required: false
         type: string
         default: "asia-northeast1"
-      hard_ceiling_minutes:
-        description: "Hard ceiling age in minutes when ttl-expires-at is missing or invalid (default 90)"
+      artifact_repository:
+        description: "Target GCP Artifact Registry Docker repository name"
         required: false
         type: string
-        default: "90"
+        default: "serverless"
+      hard_ceiling_minutes:
+        description: "Unconditional max survival age in minutes (strictly 1..60; default 60)"
+        required: false
+        type: string
+        default: "60"
       service_filter:
         description: "Optional exact canary-* service name to target (must still carry managed-by=canary-offloader label)"
         required: false
@@ -64,7 +77,7 @@ concurrency:
 
 jobs:
   reap:
-    name: Reap Expired Mode A Cloud Run Canaries
+    name: Reap Expired Mode A Cloud Run & AR Canaries
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -77,15 +90,20 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           SCHEDULE_APPLY_FLAG: ${{ vars.ENABLE_CANARY_OFFLOAD_REAPER_APPLY }}
-          GCP_PROJECT_ID: ${{ inputs.gcp_project_id || 'xworktech' }}
+          GCP_PROJECT_ID: ${{ inputs.gcp_project_id || 'xworktech-canary' }}
           GCP_REGION: ${{ inputs.gcp_region || 'asia-northeast1' }}
-          HARD_CEILING_MINUTES: ${{ inputs.hard_ceiling_minutes || '90' }}
+          ARTIFACT_REPOSITORY: ${{ inputs.artifact_repository || 'serverless' }}
+          HARD_CEILING_MINUTES: ${{ inputs.hard_ceiling_minutes || '60' }}
           SERVICE_FILTER: ${{ inputs.service_filter || '' }}
           FORCE_IMMEDIATE: ${{ inputs.force_immediate || 'false' }}
         run: |
           set -euo pipefail
-          if [[ ! "$HARD_CEILING_MINUTES" =~ ^[0-9]+$ ]]; then
-            echo "ERROR: hard_ceiling_minutes must be a positive integer" >&2
+          if [[ ! "$HARD_CEILING_MINUTES" =~ ^[0-9]+$ ]] || (( 10#$HARD_CEILING_MINUTES < 1 || 10#$HARD_CEILING_MINUTES > 60 )); then
+            echo "ERROR: hard_ceiling_minutes must be an integer between 1 and 60, got '${HARD_CEILING_MINUTES}'" >&2
+            exit 2
+          fi
+          if [[ ! "$ARTIFACT_REPOSITORY" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+            echo "ERROR: artifact_repository must be a valid repository ID, got '${ARTIFACT_REPOSITORY}'" >&2
             exit 2
           fi
           if [[ -n "$SERVICE_FILTER" && ! "$SERVICE_FILTER" =~ ^canary-[a-z0-9-]+$ ]]; then
@@ -105,6 +123,7 @@ jobs:
           echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
           echo "gcp_project_id=${GCP_PROJECT_ID}" >> "$GITHUB_OUTPUT"
           echo "gcp_region=${GCP_REGION}" >> "$GITHUB_OUTPUT"
+          echo "artifact_repository=${ARTIFACT_REPOSITORY}" >> "$GITHUB_OUTPUT"
           echo "hard_ceiling_minutes=${HARD_CEILING_MINUTES}" >> "$GITHUB_OUTPUT"
           echo "service_filter=${SERVICE_FILTER}" >> "$GITHUB_OUTPUT"
           echo "force_immediate=${FORCE_IMMEDIATE}" >> "$GITHUB_OUTPUT"
@@ -125,27 +144,33 @@ jobs:
         if: ${{ steps.mode.outputs.dry_run == 'false' }}
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
 
-      - name: Scan and reap expired canary-* services
+      - name: Scan and reap expired Cloud Run services & Artifact Registry images
         env:
           DRY_RUN: ${{ steps.mode.outputs.dry_run }}
           GCP_PROJECT_ID: ${{ steps.mode.outputs.gcp_project_id }}
           GCP_REGION: ${{ steps.mode.outputs.gcp_region }}
+          ARTIFACT_REPOSITORY: ${{ steps.mode.outputs.artifact_repository }}
           HARD_CEILING_MINUTES: ${{ steps.mode.outputs.hard_ceiling_minutes }}
           SERVICE_FILTER: ${{ steps.mode.outputs.service_filter }}
           FORCE_IMMEDIATE: ${{ steps.mode.outputs.force_immediate }}
         run: |
           set -euo pipefail
+          AR_REPO_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPOSITORY}"
           if [[ "$DRY_RUN" == "true" ]]; then
             {
               echo "### Canary Offload Orphan Reaper (dry-run)"
               echo "- Schedule: \`*/15 * * * *\`"
-              echo "- Target: \`${GCP_PROJECT_ID}\` / \`${GCP_REGION}\`"
-              echo "- Filter: label \`managed-by=canary-offloader\` AND name prefix \`canary-\`"
+              echo "- Target Cloud Run: \`${GCP_PROJECT_ID}\` / \`${GCP_REGION}\`"
+              echo "- Target Artifact Registry: \`${AR_REPO_URI}\`"
+              echo "- Filter (Cloud Run): label \`managed-by=canary-offloader\` AND name prefix \`canary-\`"
+              echo "- Filter (Artifact Registry): prefix \`${AR_REPO_URI}/\` AND (\`canary-*\` tag OR untagged)"
               if [[ -n "$SERVICE_FILTER" ]]; then
                 echo "- Exact service filter: \`${SERVICE_FILTER}\` (force_immediate=\`${FORCE_IMMEDIATE}\`)"
               fi
-              echo "- Expiry policy: \`now_epoch >= ttl-expires-at\` OR missing/invalid label AND \`createTime + ${HARD_CEILING_MINUTES}m < now\`"
-              echo "- Planned command: \`gcloud run services list --project=${GCP_PROJECT_ID} --region=${GCP_REGION} --format=json\`"
+              echo "- Expiry policy: \`now_epoch >= ttl-expires-at\` OR UNCONDITIONAL \`createTime/updateTime + ${HARD_CEILING_MINUTES}m <= now\`"
+              echo "- Planned commands:"
+              echo "  - \`gcloud run services list --project=${GCP_PROJECT_ID} --region=${GCP_REGION} --format=json\`"
+              echo "  - \`gcloud artifacts docker images list ${AR_REPO_URI} --include-tags --format=json\`"
               echo "- Set \`dry_run=false\` (dispatch) or repo var \`ENABLE_CANARY_OFFLOAD_REAPER_APPLY=true\` (schedule) after binding WIF secrets."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -156,24 +181,65 @@ jobs:
             --region="$GCP_REGION" \
             --format=json > /tmp/cloudrun-services.json
 
+          gcloud artifacts docker images list "$AR_REPO_URI" \
+            --include-tags \
+            --format=json > /tmp/ar-images.json
+
           python3 - <<'PY'
           import datetime
           import json
           import os
+          import re
           import subprocess
 
           project = os.environ["GCP_PROJECT_ID"]
           region = os.environ["GCP_REGION"]
+          artifact_repo = os.environ["ARTIFACT_REPOSITORY"]
+          ar_prefix = f"{region}-docker.pkg.dev/{project}/{artifact_repo}/"
           hard_ceiling_s = int(os.environ["HARD_CEILING_MINUTES"]) * 60
           service_filter = os.environ.get("SERVICE_FILTER", "").strip()
           force_immediate = os.environ.get("FORCE_IMMEDIATE", "false").strip().lower() == "true"
           now_epoch = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
 
+          _ISO_FRAC_RE = re.compile(r"(\.[0-9]+)")
+
+          def parse_ts(raw):
+              if not isinstance(raw, str) or not raw.strip():
+                  return None
+              text = raw.strip()
+              if text.endswith(("Z", "z")):
+                  text = text[:-1] + "+00:00"
+              match = _ISO_FRAC_RE.search(text)
+              if match and len(match.group(1)) > 7:
+                  text = text[: match.start(1)] + match.group(1)[:7] + text[match.end(1) :]
+              try:
+                  dt = datetime.datetime.fromisoformat(text)
+              except ValueError:
+                  return None
+              if dt.tzinfo is None:
+                  dt = dt.replace(tzinfo=datetime.timezone.utc)
+              return int(dt.astimezone(datetime.timezone.utc).timestamp())
+
+          def matches_service_filter(pkg, tags, filt):
+              if not filt:
+                  return False
+              # e.g. filt = canary-billing-deadbeef or canary-billing-service-deadbeef
+              svc_body = filt[len("canary-"):] if filt.startswith("canary-") else filt
+              short_id = svc_body.rsplit("-", 1)[-1] if "-" in svc_body else ""
+              pkg_name = pkg.rsplit("/", 1)[-1].lower()
+              svc_prefix = svc_body.rsplit("-", 1)[0] if "-" in svc_body else svc_body
+              pkg_ok = (pkg_name == svc_prefix) or pkg_name.startswith(svc_prefix) or svc_prefix.startswith(pkg_name)
+              tag_list = [str(t).lower() for t in tags]
+              if short_id and len(short_id) >= 4:
+                  return pkg_ok and any(short_id in t for t in tag_list)
+              return pkg_ok
+
+          # 1. Cloud Run sweep
           with open("/tmp/cloudrun-services.json", encoding="utf-8") as fh:
               services = json.load(fh)
 
-          deleted = []
-          kept = []
+          deleted_cr = []
+          kept_cr = []
           for svc in services:
               meta = svc.get("metadata") or {}
               name = str(meta.get("name") or "")
@@ -188,23 +254,17 @@ jobs:
                   continue
 
               expires_raw = str(labels.get("ttl-expires-at") or "").strip()
+              created_ts = parse_ts(meta.get("creationTimestamp") or meta.get("createTime"))
               reason = ""
               if force_immediate and service_filter and name == service_filter:
                   reason = "force_immediate post-promotion cleanup"
-              elif expires_raw.isdigit():
-                  if now_epoch >= int(expires_raw):
-                      reason = f"expired ttl-expires-at={expires_raw}"
-              else:
-                  created_raw = str(meta.get("creationTimestamp") or meta.get("createTime") or "").strip()
-                  if created_raw:
-                      created_ts = int(
-                          datetime.datetime.fromisoformat(created_raw.replace("Z", "+00:00")).timestamp()
-                      )
-                      if created_ts + hard_ceiling_s < now_epoch:
-                          reason = f"missing/invalid ttl-expires-at and exceeded {hard_ceiling_s // 60}m hard ceiling"
+              elif created_ts is not None and created_ts + hard_ceiling_s <= now_epoch:
+                  reason = f"unconditional {hard_ceiling_s // 60}m hard ceiling exceeded"
+              elif expires_raw.isdigit() and now_epoch >= int(expires_raw):
+                  reason = f"expired ttl-expires-at={expires_raw}"
 
               if reason:
-                  print(f"[reap] deleting {name} ({reason})")
+                  print(f"[reap][cloud-run] deleting {name} ({reason})")
                   subprocess.run(
                       [
                           "gcloud", "run", "services", "delete", name,
@@ -214,15 +274,66 @@ jobs:
                       ],
                       check=True,
                   )
-                  deleted.append((name, reason))
+                  deleted_cr.append((name, reason))
               else:
-                  kept.append(name)
+                  kept_cr.append(name)
+
+          # 2. Artifact Registry sweep
+          with open("/tmp/ar-images.json", encoding="utf-8") as fh:
+              images = json.load(fh)
+
+          deleted_ar = []
+          kept_ar = []
+          for img in images:
+              pkg = str(img.get("package") or "").strip()
+              version = str(img.get("version") or "").strip()
+              raw_tags = img.get("tags") or []
+              if isinstance(raw_tags, str):
+                  tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+              elif isinstance(raw_tags, list):
+                  tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+              else:
+                  tags = []
+
+              if not pkg.startswith(ar_prefix) or not version.startswith("sha256:"):
+                  continue
+
+              is_canary_or_untagged = (not tags) or any(t.startswith("canary-") for t in tags)
+              if not is_canary_or_untagged:
+                  continue
+
+              if service_filter and not matches_service_filter(pkg, tags, service_filter):
+                  continue
+
+              ts_epoch = parse_ts(img.get("updateTime") or img.get("createTime"))
+              reason = ""
+              if force_immediate and service_filter and matches_service_filter(pkg, tags, service_filter):
+                  reason = "force_immediate post-promotion cleanup"
+              elif ts_epoch is not None and ts_epoch + hard_ceiling_s <= now_epoch:
+                  reason = f"unconditional {hard_ceiling_s // 60}m hard ceiling exceeded"
+
+              ref = f"{pkg}@{version}"
+              if reason:
+                  print(f"[reap][artifact-registry] deleting {ref} tags={tags} ({reason})")
+                  subprocess.run(
+                      [
+                          "gcloud", "artifacts", "docker", "images", "delete", ref,
+                          "--delete-tags",
+                          "--quiet",
+                      ],
+                      check=True,
+                  )
+                  deleted_ar.append((ref, tags, reason))
+              else:
+                  kept_ar.append(ref)
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
               fh.write("### Canary Offload Orphan Reaper (apply)\n")
               fh.write(f"- Project/Region: `{project}` / `{region}`\n")
-              fh.write(f"- Deleted: `{len(deleted)}`\n")
-              for name, reason in deleted:
-                  fh.write(f"  - `{name}` ({reason})\n")
-              fh.write(f"- Kept active managed canaries: `{len(kept)}`\n")
+              fh.write(f"- Cloud Run deleted: `{len(deleted_cr)}` (kept active: `{len(kept_cr)}`)\n")
+              for name, reason in deleted_cr:
+                  fh.write(f"  - Cloud Run `{name}` ({reason})\n")
+              fh.write(f"- Artifact Registry deleted (`{ar_prefix}`): `{len(deleted_ar)}` (kept active: `{len(kept_ar)}`)\n")
+              for ref, tags, reason in deleted_ar:
+                  fh.write(f"  - AR `{ref}` tags=`{','.join(tags) or '<untagged>'}` ({reason})\n")
           PY

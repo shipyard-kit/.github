@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Dual-plane post-success canary cleanup verifier (pure Python stdlib).
+"""Tri-plane post-success canary cleanup verifier (pure Python stdlib).
 
-Validates that after a release succeeds, zero leftover canary replicas or
-ephemeral Cloud Run canary services remain:
+Validates that after a release succeeds (or after the 60m hard ceiling), zero
+leftover canary replicas, ephemeral Cloud Run canary services, or ephemeral
+Artifact Registry canary images remain:
   1. K3s / Flagger plane:
      - Each Flagger Canary has status.phase == "Succeeded" and status.canaryWeight == 0
      - Each canary target Deployment (metadata.name == spec.targetRef.name) has
@@ -11,10 +12,14 @@ ephemeral Cloud Run canary services remain:
      - Zero managed `canary-*` services (label `managed-by=canary-offloader`) remain
        matching the released service/SHA (when --released-service / --released-sha given)
      - Flags any expired or orphaned managed `canary-*` services past `ttl-expires-at`
-       or creation timestamp + hard_ceiling_minutes (default 90m)
+       OR unconditionally past creation timestamp + hard_ceiling_minutes (default 60m)
+  3. Artifact Registry plane:
+     - Zero images under `<repo>/serverless/` matching the released service/SHA
+     - Flags any `canary-*` tagged or untagged image unconditionally older than
+       hard_ceiling_minutes (default 60m)
 
 All inputs are local JSON fixtures or snapshots exported from kubectl/gcloud.
-Exits 0 only when both planes pass cleanly; exits 1 otherwise.
+Exits 0 only when all provided planes pass cleanly; exits 1 otherwise.
 """
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ REQUIRED_MANAGED_BY_KEY = "managed-by"
 REQUIRED_MANAGED_BY_VALUE = "canary-offloader"
 REQUIRED_SERVICE_PREFIX = "canary-"
 TTL_EXPIRES_AT_KEY = "ttl-expires-at"
-DEFAULT_HARD_CEILING_MINUTES = 90
+DEFAULT_HARD_CEILING_MINUTES = 60
 
 _DIGITS_RE = re.compile(r"^[0-9]+$")
 _ISO_FRAC_RE = re.compile(r"(\.[0-9]+)")
@@ -94,11 +99,39 @@ def _matches_released(name: str, labels: dict[str, Any], released_service: str, 
     return svc_ok and sha_ok
 
 
+def _extract_tags(raw_tags: Any) -> list[str]:
+    if isinstance(raw_tags, str):
+        return [t.strip() for t in raw_tags.split(",") if t.strip()]
+    if isinstance(raw_tags, list):
+        return [str(t).strip() for t in raw_tags if str(t).strip()]
+    return []
+
+
+def _image_matches_released(pkg: str, tags: list[str], released_service: str, released_sha: str) -> bool:
+    svc = released_service.strip().lower()
+    sha = re.sub(r"[^a-z0-9]", "", released_sha.strip().lower())
+    if not svc and not sha:
+        return False
+    pkg_name = pkg.rsplit("/", 1)[-1].lower()
+    svc_ok = True
+    if svc:
+        svc_ok = pkg_name == svc or pkg_name.startswith(f"{svc}-") or svc.startswith(pkg_name)
+    sha_ok = True
+    if sha:
+        short_sha = sha[:8]
+        sha_ok = any(
+            short_sha in re.sub(r"[^a-z0-9]", "", t.lower())
+            for t in tags
+        )
+    return svc_ok and sha_ok
+
+
 def verify_cleanup(
     *,
     canaries_payload: Any = None,
     deployments_payload: Any = None,
     cloudrun_payload: Any = None,
+    artifact_images_payload: Any = None,
     released_service: str = "",
     released_sha: str = "",
     hard_ceiling_minutes: int = DEFAULT_HARD_CEILING_MINUTES,
@@ -111,6 +144,7 @@ def verify_cleanup(
     checked_canaries = 0
     checked_deployments = 0
     checked_cloudrun = 0
+    checked_artifact_images = 0
 
     deployments_by_name: dict[str, dict[str, Any]] = {}
     for dep in _extract_items(deployments_payload):
@@ -183,6 +217,15 @@ def verify_cleanup(
             })
             continue
 
+        created_epoch = _parse_rfc3339_epoch(meta.get("creationTimestamp") or meta.get("createTime"))
+        if created_epoch is not None and created_epoch + hard_ceiling_s <= now:
+            findings.append({
+                "plane": "cloud-run",
+                "resource": f"Service/{name}",
+                "reason": f"managed canary exceeded unconditional {hard_ceiling_minutes}m hard ceiling",
+            })
+            continue
+
         expires_raw = str(labels.get(TTL_EXPIRES_AT_KEY) or "").strip()
         if _DIGITS_RE.match(expires_raw):
             expires_epoch = int(expires_raw)
@@ -192,14 +235,35 @@ def verify_cleanup(
                     "resource": f"Service/{name}",
                     "reason": f"expired managed canary (ttl-expires-at={expires_epoch} <= now={now})",
                 })
-        else:
-            created_epoch = _parse_rfc3339_epoch(meta.get("creationTimestamp") or meta.get("createTime"))
-            if created_epoch is not None and created_epoch + hard_ceiling_s < now:
-                findings.append({
-                    "plane": "cloud-run",
-                    "resource": f"Service/{name}",
-                    "reason": f"orphaned managed canary missing valid ttl-expires-at past {hard_ceiling_minutes}m hard ceiling",
-                })
+
+    # 3. Artifact Registry plane checks.
+    for img in _extract_items(artifact_images_payload):
+        pkg = str(img.get("package") or "").strip()
+        version = str(img.get("version") or "").strip()
+        if "/serverless/" not in pkg:
+            continue
+        tags = _extract_tags(img.get("tags"))
+        checked_artifact_images += 1
+        resource = f"Image/{pkg}@{version}" if version else f"Image/{pkg}"
+
+        if _image_matches_released(pkg, tags, released_service, released_sha):
+            findings.append({
+                "plane": "artifact-registry",
+                "resource": resource,
+                "reason": f"residual Artifact Registry canary image for released service={released_service or '*'} sha={released_sha or '*'} tags={tags}",
+            })
+            continue
+
+        is_canary_or_untagged = (not tags) or any(t.startswith("canary-") for t in tags)
+        if not is_canary_or_untagged:
+            continue
+        ts_epoch = _parse_rfc3339_epoch(img.get("updateTime") or img.get("createTime"))
+        if ts_epoch is not None and ts_epoch + hard_ceiling_s <= now:
+            findings.append({
+                "plane": "artifact-registry",
+                "resource": resource,
+                "reason": f"canary/untagged Artifact Registry image exceeded unconditional {hard_ceiling_minutes}m hard ceiling",
+            })
 
     return {
         "ok": len(findings) == 0,
@@ -207,6 +271,7 @@ def verify_cleanup(
             "canaries": checked_canaries,
             "target_deployments": checked_deployments,
             "managed_cloudrun_services": checked_cloudrun,
+            "artifact_registry_images": checked_artifact_images,
         },
         "released_service": released_service,
         "released_sha": released_sha,
@@ -216,10 +281,11 @@ def verify_cleanup(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify dual-plane post-success canary cleanup.")
+    parser = argparse.ArgumentParser(description="Verify tri-plane post-success canary cleanup.")
     parser.add_argument("--canaries-json", default="", help="Path to `kubectl get canary -o json` output")
     parser.add_argument("--deployments-json", default="", help="Path to `kubectl get deploy -o json` output")
     parser.add_argument("--cloudrun-services-json", default="", help="Path to `gcloud run services list --format=json` output")
+    parser.add_argument("--artifact-images-json", default="", help="Path to `gcloud artifacts docker images list --include-tags --format=json` output")
     parser.add_argument("--released-service", default="", help="Service name just released (e.g. billing-service, console)")
     parser.add_argument("--released-sha", default="", help="Short or full commit SHA just released")
     parser.add_argument("--hard-ceiling-minutes", type=int, default=DEFAULT_HARD_CEILING_MINUTES)
@@ -231,6 +297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         canaries_payload=_load_json(args.canaries_json) if args.canaries_json else None,
         deployments_payload=_load_json(args.deployments_json) if args.deployments_json else None,
         cloudrun_payload=_load_json(args.cloudrun_services_json) if args.cloudrun_services_json else None,
+        artifact_images_payload=_load_json(args.artifact_images_json) if args.artifact_images_json else None,
         released_service=args.released_service,
         released_sha=args.released_sha,
         hard_ceiling_minutes=args.hard_ceiling_minutes,
@@ -242,10 +309,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if result["ok"]:
         print(
-            f"OK: dual-plane canary cleanup verified "
+            f"OK: tri-plane canary cleanup verified "
             f"(canaries={result['checked']['canaries']}, "
             f"target_deployments={result['checked']['target_deployments']}, "
-            f"managed_cloudrun={result['checked']['managed_cloudrun_services']})"
+            f"managed_cloudrun={result['checked']['managed_cloudrun_services']}, "
+            f"artifact_registry_images={result['checked']['artifact_registry_images']})"
         )
         return 0
 
