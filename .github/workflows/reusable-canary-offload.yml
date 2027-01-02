@@ -54,8 +54,8 @@ on:
       ttl_minutes:
         description: "Ephemeral canary TTL in minutes (strictly 15..60; default 30)"
         required: false
-        type: number
-        default: 30
+        type: string
+        default: "30"
       dry_run:
         description: "Safe plan-only mode (true by default; requires WIF secrets only when false)"
         required: false
