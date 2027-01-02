@@ -119,6 +119,31 @@ on:
         required: false
         type: number
         default: 5
+      container_port:
+        description: "Container HTTP port for ephemeral Cloud Run canary"
+        required: false
+        type: number
+        default: 8080
+      cpu:
+        description: "Cloud Run CPU allocation for ephemeral Mode A canary"
+        required: false
+        type: string
+        default: "1"
+      memory:
+        description: "Cloud Run memory allocation for ephemeral Mode A canary"
+        required: false
+        type: string
+        default: "512Mi"
+      env_vars:
+        description: "Optional comma-separated KEY=VAL non-secret env vars for standby/read-only Mode A"
+        required: false
+        type: string
+        default: ""
+      allow_unauthenticated:
+        description: "Allow unauthenticated HTTP access to ephemeral canary (false keeps IAM-protected and sends X-Serverless-Authorization)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       gcp_workload_identity_provider:
         description: "GCP WIF provider resource name (required only when dry_run is false)"
@@ -321,6 +346,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      packages: read
       id-token: write
     steps:
       - name: Check out unified mirror convention (read-only)
@@ -336,12 +362,31 @@ jobs:
             scripts
           persist-credentials: false
 
+      - name: Set up crane (live mirror only)
+        if: ${{ inputs.dry_run != true }}
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+
       - name: Authenticate to GCP via Workload Identity Federation (live mode only)
         if: ${{ inputs.dry_run != true }}
+        id: gcp_auth
         uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           workload_identity_provider: ${{ secrets.gcp_workload_identity_provider }}
           service_account: ${{ secrets.gcp_service_account }}
+          token_format: access_token
+
+      - name: Log in to GHCR and Artifact Registry (live mirror only)
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GCP_ACCESS_TOKEN: ${{ steps.gcp_auth.outputs.access_token }}
+          TARGET_REGISTRY: ${{ inputs.target_registry }}
+        run: |
+          set -euo pipefail
+          AR_HOST="${TARGET_REGISTRY%%/*}"
+          printf '%s' "${GITHUB_TOKEN}" | crane auth login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          printf '%s' "${GCP_ACCESS_TOKEN}" | crane auth login "${AR_HOST}" -u oauth2accesstoken --password-stdin
 
       - name: Mirror image to Artifact Registry (or dry-run plan)
         env:
@@ -418,6 +463,11 @@ jobs:
           TTL_EXPIRES_AT: ${{ needs.validate-and-plan.outputs.ttl_expires_at }}
           MIN_SCALE: ${{ inputs.min_scale }}
           MAX_SCALE: ${{ inputs.max_scale }}
+          CONTAINER_PORT: ${{ inputs.container_port }}
+          CPU: ${{ inputs.cpu }}
+          MEMORY: ${{ inputs.memory }}
+          ENV_VARS: ${{ inputs.env_vars }}
+          ALLOW_UNAUTHENTICATED: ${{ inputs.allow_unauthenticated }}
           CANARY_URL_OVERRIDE: ${{ inputs.canary_url_override }}
         run: |
           set -euo pipefail
@@ -427,26 +477,49 @@ jobs:
             echo "canary_url=${CANARY_URL_OVERRIDE}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          AUTH_FLAG="--no-allow-unauthenticated"
+          if [[ "$ALLOW_UNAUTHENTICATED" == "true" ]]; then
+            AUTH_FLAG="--allow-unauthenticated"
+          fi
           if [[ "$DRY_RUN" == "true" ]]; then
             PLACEHOLDER_URL="https://${CANARY_SERVICE_NAME}-dryrun.${GCP_REGION}.run.app"
             echo "[dry-run] gcloud run deploy '${CANARY_SERVICE_NAME}' \\"
             echo "  --project='${GCP_PROJECT_ID}' \\"
             echo "  --region='${GCP_REGION}' \\"
             echo "  --image='${MIRRORED_IMAGE_REF}' \\"
+            echo "  --port='${CONTAINER_PORT}' \\"
+            echo "  --cpu='${CPU}' \\"
+            echo "  --memory='${MEMORY}' \\"
+            echo "  --timeout=300 \\"
             echo "  --min-instances='${MIN_SCALE}' \\"
             echo "  --max-instances='${MAX_SCALE}' \\"
+            echo "  ${AUTH_FLAG} \\"
+            if [[ -n "$ENV_VARS" ]]; then
+              echo "  --set-env-vars='<configured>' \\"
+            fi
             echo "  --labels='${LABELS}'"
             echo "canary_url=${PLACEHOLDER_URL}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          gcloud run deploy "$CANARY_SERVICE_NAME" \
-            --project="$GCP_PROJECT_ID" \
-            --region="$GCP_REGION" \
-            --image="$MIRRORED_IMAGE_REF" \
-            --min-instances="$MIN_SCALE" \
-            --max-instances="$MAX_SCALE" \
-            --labels="$LABELS" \
+          DEPLOY_ARGS=(
+            "$CANARY_SERVICE_NAME"
+            --project="$GCP_PROJECT_ID"
+            --region="$GCP_REGION"
+            --image="$MIRRORED_IMAGE_REF"
+            --port="$CONTAINER_PORT"
+            --cpu="$CPU"
+            --memory="$MEMORY"
+            --timeout=300
+            --min-instances="$MIN_SCALE"
+            --max-instances="$MAX_SCALE"
+            "$AUTH_FLAG"
+            --labels="$LABELS"
             --quiet
+          )
+          if [[ -n "$ENV_VARS" ]]; then
+            DEPLOY_ARGS+=(--set-env-vars="$ENV_VARS")
+          fi
+          gcloud run deploy "${DEPLOY_ARGS[@]}"
           CANARY_URL="$(gcloud run services describe "$CANARY_SERVICE_NAME" \
             --project="$GCP_PROJECT_ID" \
             --region="$GCP_REGION" \
@@ -463,8 +536,14 @@ jobs:
           CANARY_URL: ${{ steps.deploy.outputs.canary_url }}
           PROBE_PATHS_JSON: ${{ inputs.probe_paths_json }}
           PROBE_TIMEOUT_SECONDS: ${{ inputs.probe_timeout_seconds }}
+          ALLOW_UNAUTHENTICATED: ${{ inputs.allow_unauthenticated }}
         run: |
           set -euo pipefail
+          ID_TOKEN=""
+          if [[ "$DRY_RUN" != "true" && "$ALLOW_UNAUTHENTICATED" != "true" ]]; then
+            ID_TOKEN="$(gcloud auth print-identity-token --audiences="$CANARY_URL" 2>/dev/null || gcloud auth print-identity-token)"
+          fi
+          export ID_TOKEN
           python3 - <<'PY'
           import json
           import os
@@ -475,6 +554,7 @@ jobs:
           base_url = os.environ["CANARY_URL"].rstrip("/")
           timeout_s = int(os.environ["PROBE_TIMEOUT_SECONDS"])
           probes = json.loads(os.environ["PROBE_PATHS_JSON"])
+          id_token = os.environ.get("ID_TOKEN", "").strip()
 
           failures = []
           for idx, probe in enumerate(probes, start=1):
@@ -486,11 +566,15 @@ jobs:
               url = f"{base_url}{path}"
 
               if dry_run:
-                  print(f"[dry-run] probe {idx}/{len(probes)}: {method} {url} -> expect HTTP {expect_status}" + (f" body contains {expect_body!r}" if expect_body else ""))
+                  auth_note = " (with X-Serverless-Authorization)" if os.environ.get("ALLOW_UNAUTHENTICATED") != "true" else ""
+                  print(f"[dry-run] probe {idx}/{len(probes)}: {method} {url}{auth_note} -> expect HTTP {expect_status}" + (f" body contains {expect_body!r}" if expect_body else ""))
                   continue
 
               data = None
               headers = {"User-Agent": "shipyard-mode-a-canary-probe/1.0"}
+              if id_token:
+                  # Use X-Serverless-Authorization so Cloud Run IAM never collides with app Authorization headers.
+                  headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
               if body_payload is not None:
                   data = (json.dumps(body_payload) if not isinstance(body_payload, str) else body_payload).encode("utf-8")
                   headers["Content-Type"] = "application/json"
