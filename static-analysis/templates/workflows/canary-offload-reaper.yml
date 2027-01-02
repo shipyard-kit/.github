@@ -33,7 +33,7 @@ on:
         description: "Target GCP project ID"
         required: false
         type: string
-        default: "xworktech"
+        default: "xworktech-canary"
       gcp_region:
         description: "Target GCP region"
         required: false
@@ -77,7 +77,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           SCHEDULE_APPLY_FLAG: ${{ vars.ENABLE_CANARY_OFFLOAD_REAPER_APPLY }}
-          GCP_PROJECT_ID: ${{ inputs.gcp_project_id || 'xworktech' }}
+          GCP_PROJECT_ID: ${{ inputs.gcp_project_id || 'xworktech-canary' }}
           GCP_REGION: ${{ inputs.gcp_region || 'asia-northeast1' }}
           HARD_CEILING_MINUTES: ${{ inputs.hard_ceiling_minutes || '90' }}
           SERVICE_FILTER: ${{ inputs.service_filter || '' }}
