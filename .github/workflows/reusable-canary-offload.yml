@@ -530,6 +530,16 @@ jobs:
           fi
           echo "canary_url=${CANARY_URL}" >> "$GITHUB_OUTPUT"
 
+      - name: Mint Cloud Run ID token (IAM-protected probes only)
+        if: ${{ inputs.dry_run != true && inputs.allow_unauthenticated != true }}
+        id: probe_id_token
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ secrets.gcp_workload_identity_provider }}
+          service_account: ${{ secrets.gcp_service_account }}
+          token_format: id_token
+          id_token_audience: ${{ steps.deploy.outputs.canary_url }}
+
       - name: Run Mode A secret-free six-chain HTTP probes
         env:
           DRY_RUN: ${{ needs.validate-and-plan.outputs.dry_run }}
@@ -537,13 +547,13 @@ jobs:
           PROBE_PATHS_JSON: ${{ inputs.probe_paths_json }}
           PROBE_TIMEOUT_SECONDS: ${{ inputs.probe_timeout_seconds }}
           ALLOW_UNAUTHENTICATED: ${{ inputs.allow_unauthenticated }}
+          ID_TOKEN: ${{ steps.probe_id_token.outputs.id_token }}
         run: |
           set -euo pipefail
-          ID_TOKEN=""
-          if [[ "$DRY_RUN" != "true" && "$ALLOW_UNAUTHENTICATED" != "true" ]]; then
-            ID_TOKEN="$(gcloud auth print-identity-token --audiences="$CANARY_URL" 2>/dev/null || gcloud auth print-identity-token)"
+          if [[ "$DRY_RUN" != "true" && "$ALLOW_UNAUTHENTICATED" != "true" && -z "${ID_TOKEN:-}" ]]; then
+            echo "ERROR: ID_TOKEN is empty for IAM-protected probe" >&2
+            exit 1
           fi
-          export ID_TOKEN
           python3 - <<'PY'
           import json
           import os
