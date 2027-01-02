@@ -71,6 +71,11 @@ on:
         required: false
         type: boolean
         default: true
+      cleanup_artifact_image:
+        description: "Immediately delete the ephemeral Artifact Registry canary image in cleanup job (true by default; GCP 3600s AR cleanup policy acts as backup)"
+        required: false
+        type: boolean
+        default: true
       purge_stale_same_service:
         description: "During cleanup, also reap already-expired managed canary-<service_name>-* services carrying managed-by=canary-offloader"
         required: false
@@ -253,9 +258,10 @@ jobs:
           # Derive target tag and canary service name.
           if not target_tag:
               if has_tag:
-                  target_tag = last_segment.split(":", 1)[1]
+                  raw_tag = last_segment.split(":", 1)[1]
+                  target_tag = raw_tag if raw_tag.startswith("canary-") else f"canary-{raw_tag}"
               else:
-                  target_tag = "sha256-" + digest.split(":", 1)[1][:12]
+                  target_tag = "canary-" + digest.split(":", 1)[1][:12]
           if target_tag == "latest":
               raise SystemExit("ERROR: target_tag must never be 'latest'")
           if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", target_tag):
@@ -516,15 +522,23 @@ jobs:
           PY
 
   cleanup:
-    name: Ephemeral Canary Cleanup / TTL Handoff
-    needs: [validate-and-plan, deploy-and-probe]
+    name: Ephemeral Canary Cleanup (Cloud Run + Artifact Registry)
+    needs: [validate-and-plan, mirror-image, deploy-and-probe]
     if: >-
       always() &&
       needs.validate-and-plan.result == 'success' &&
-      inputs.canary_url_override == '' &&
       (
-        ((needs.deploy-and-probe.result == 'failure' || needs.deploy-and-probe.result == 'cancelled') && inputs.cleanup_on_failure == true) ||
-        (needs.deploy-and-probe.result == 'success' && inputs.cleanup_after_probe == true)
+        (
+          inputs.canary_url_override == '' &&
+          (
+            ((needs.deploy-and-probe.result == 'failure' || needs.deploy-and-probe.result == 'cancelled') && inputs.cleanup_on_failure == true) ||
+            (needs.deploy-and-probe.result == 'success' && inputs.cleanup_after_probe == true)
+          )
+        ) ||
+        (
+          inputs.cleanup_artifact_image == true &&
+          (needs.mirror-image.result == 'success' || needs.mirror-image.result == 'failure' || needs.mirror-image.result == 'cancelled')
+        )
       )
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -544,6 +558,12 @@ jobs:
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
 
       - name: Delete ephemeral Cloud Run canary service (or dry-run plan)
+        if: >-
+          inputs.canary_url_override == '' &&
+          (
+            ((needs.deploy-and-probe.result == 'failure' || needs.deploy-and-probe.result == 'cancelled') && inputs.cleanup_on_failure == true) ||
+            (needs.deploy-and-probe.result == 'success' && inputs.cleanup_after_probe == true)
+          )
         env:
           DRY_RUN: ${{ needs.validate-and-plan.outputs.dry_run }}
           GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
@@ -596,6 +616,7 @@ jobs:
               --region="$GCP_REGION" \
               --format=json > /tmp/same-service-canaries.json
             PURGED_STALE="$(python3 - <<'PY'
+          import datetime
           import json
           import os
           import subprocess
@@ -606,6 +627,7 @@ jobs:
           prefix = f"canary-{os.environ['SERVICE_NAME']}-"
           current_name = os.environ["CANARY_SERVICE_NAME"]
           now_epoch = int(time.time())
+          hard_ceiling_s = 60 * 60
           deleted = 0
 
           with open("/tmp/same-service-canaries.json", encoding="utf-8") as fh:
@@ -620,7 +642,15 @@ jobs:
               if labels.get("managed-by") != "canary-offloader":
                   continue
               expires_raw = str(labels.get("ttl-expires-at") or "").strip()
-              if expires_raw.isdigit() and now_epoch >= int(expires_raw):
+              expired = expires_raw.isdigit() and now_epoch >= int(expires_raw)
+              created_raw = str(meta.get("creationTimestamp") or meta.get("createTime") or "").strip()
+              past_ceiling = False
+              if created_raw:
+                  created_ts = int(
+                      datetime.datetime.fromisoformat(created_raw.replace("Z", "+00:00")).timestamp()
+                  )
+                  past_ceiling = created_ts + hard_ceiling_s <= now_epoch
+              if expired or past_ceiling:
                   subprocess.run(
                       ["gcloud", "run", "services", "delete", name, f"--project={project}", f"--region={region}", "--quiet"],
                       check=True,
@@ -636,6 +666,70 @@ jobs:
             echo "- Deleted service: \`${CANARY_SERVICE_NAME}\` (reason: \`probe_${PROBE_RESULT}\`)"
             echo "- Post-delete absence check: \`verified (not found)\`"
             echo "- Purged stale same-service expired canaries: \`${PURGED_STALE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete ephemeral Artifact Registry canary image (or dry-run plan)
+        if: >-
+          inputs.cleanup_artifact_image == true &&
+          (needs.mirror-image.result == 'success' || needs.mirror-image.result == 'failure' || needs.mirror-image.result == 'cancelled')
+        env:
+          DRY_RUN: ${{ needs.validate-and-plan.outputs.dry_run }}
+          TARGET_REGISTRY: ${{ inputs.target_registry }}
+          TARGET_TAG: ${{ needs.validate-and-plan.outputs.target_tag }}
+          MIRRORED_IMAGE_REF: ${{ needs.validate-and-plan.outputs.mirrored_image_ref }}
+          MIRROR_RESULT: ${{ needs.mirror-image.result }}
+          PROBE_RESULT: ${{ needs.deploy-and-probe.result }}
+        run: |
+          set -euo pipefail
+          REGISTRY_PREFIX="${TARGET_REGISTRY%/}/"
+          if [[ "$MIRRORED_IMAGE_REF" != "${REGISTRY_PREFIX}"* ]]; then
+            echo "ERROR: refusing to delete image outside target registry '${REGISTRY_PREFIX}': ${MIRRORED_IMAGE_REF}" >&2
+            exit 1
+          fi
+          if [[ "$TARGET_TAG" != canary-* ]]; then
+            echo "ERROR: refusing to delete Artifact Registry image without 'canary-' tag prefix: ${TARGET_TAG}" >&2
+            exit 1
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "[dry-run] reason=mirror_${MIRROR_RESULT}_probe_${PROBE_RESULT}"
+            echo "[dry-run] gcloud artifacts docker images delete '${MIRRORED_IMAGE_REF}' --delete-tags --quiet"
+            echo "[dry-run] verify absent: ! gcloud artifacts docker images describe '${MIRRORED_IMAGE_REF}'"
+            {
+              echo "### Mode A Artifact Registry Cleanup Verified (dry-run)"
+              echo "- Image: \`${MIRRORED_IMAGE_REF}\` (reason: \`mirror_${MIRROR_RESULT}_probe_${PROBE_RESULT}\`)"
+              echo "- Planned delete + post-delete absence check: \`ok\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! gcloud artifacts docker images describe "$MIRRORED_IMAGE_REF" >/dev/null 2>&1; then
+            echo "[info] Artifact Registry image not found (already deleted or mirror did not complete): ${MIRRORED_IMAGE_REF}"
+            {
+              echo "### Mode A Artifact Registry Cleanup Verified"
+              echo "- Image: \`${MIRRORED_IMAGE_REF}\` (status: \`already absent\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          DIGEST="$(gcloud artifacts docker images describe "$MIRRORED_IMAGE_REF" --format='value(image_summary.digest)' 2>/dev/null || true)"
+          IMAGE_REPO="${MIRRORED_IMAGE_REF%:*}"
+          if [[ -n "$DIGEST" ]]; then
+            DELETE_TARGET="${IMAGE_REPO}@${DIGEST}"
+          else
+            DELETE_TARGET="$MIRRORED_IMAGE_REF"
+          fi
+
+          gcloud artifacts docker images delete "$DELETE_TARGET" --delete-tags --quiet
+
+          if gcloud artifacts docker images describe "$MIRRORED_IMAGE_REF" >/dev/null 2>&1; then
+            echo "ERROR: Artifact Registry image still exists after delete: ${MIRRORED_IMAGE_REF}" >&2
+            exit 1
+          fi
+
+          {
+            echo "### Mode A Artifact Registry Cleanup Verified"
+            echo "- Deleted image: \`${DELETE_TARGET}\` (tag: \`${TARGET_TAG}\`)"
+            echo "- Post-delete absence check: \`verified (not found)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   ttl-handoff-note:
@@ -662,6 +756,6 @@ jobs:
           {
             echo "### Mode A TTL Reaper Handoff"
             echo "- Service \`${CANARY_SERVICE_NAME}\` carries labels \`managed-by=canary-offloader\`, \`ttl-minutes=${TTL_MINUTES}\`, \`ttl-expires-at=${TTL_EXPIRES_AT}\`."
-            echo "- Scheduled fallback reaper (\`*/15 * * * *\`, template: \`static-analysis/templates/workflows/canary-offload-reaper.yml\`) will delete the service once \`now_epoch >= ttl-expires-at\` (hard ceiling \`90m\` if label is missing or invalid)."
+            echo "- Scheduled fallback reaper (\`*/15 * * * *\`, \`.github/workflows/canary-offload-reaper.yml\`) will unconditionally delete Cloud Run and Artifact Registry canary resources once \`now_epoch >= ttl-expires-at\` or at the \`60m\` hard ceiling (GCP native \`3600s\` AR cleanup policy also enforces deletion)."
             echo "- Run mode: \`dry_run=${DRY_RUN}\`."
           } >> "$GITHUB_STEP_SUMMARY"

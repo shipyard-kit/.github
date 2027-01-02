@@ -178,6 +178,83 @@ class VerifyCanaryCleanupTest(unittest.TestCase):
             saved = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertTrue(saved["ok"])
 
+    def test_unconditional_60m_hard_ceiling_flags_future_ttl_cloudrun(self) -> None:
+        self.assertEqual(MOD.DEFAULT_HARD_CEILING_MINUTES, 60)
+        # Created 60m ago relative to self.now (1766650000 -> 1766646400)
+        created_iso = "2025-12-25T07:06:40Z"
+        cloudrun = [
+            {
+                "metadata": {
+                    "name": "canary-billing-aged0001",
+                    "creationTimestamp": created_iso,
+                    "labels": {
+                        "managed-by": "canary-offloader",
+                        "ttl-expires-at": str(self.now + 7200),  # future TTL must NOT bypass 60m ceiling
+                    },
+                }
+            }
+        ]
+        res = MOD.verify_cleanup(cloudrun_payload=cloudrun, now_epoch=self.now)
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["findings"]), 1)
+        self.assertEqual(res["findings"][0]["plane"], "cloud-run")
+        self.assertIn("60m hard ceiling", res["findings"][0]["reason"])
+
+    def test_clean_artifact_registry_passes(self) -> None:
+        ar_images = [
+            # Active unrelated canary image updated 10m ago
+            {
+                "package": "asia-northeast1-docker.pkg.dev/xworktech-canary/serverless/accounts",
+                "version": "sha256:" + "1" * 64,
+                "tags": ["canary-11223344"],
+                "updateTime": "2025-12-25T07:56:40Z",
+            },
+            # Unrelated repo outside /serverless/ must be ignored
+            {
+                "package": "asia-northeast1-docker.pkg.dev/xworktech-canary/other/app",
+                "version": "sha256:" + "2" * 64,
+                "tags": ["canary-deadbeef"],
+                "updateTime": "2025-01-01T00:00:00Z",
+            },
+        ]
+        res = MOD.verify_cleanup(
+            artifact_images_payload=ar_images,
+            released_service="billing-service",
+            released_sha="deadbeef",
+            now_epoch=self.now,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["checked"]["artifact_registry_images"], 1)
+
+    def test_residual_and_aged_artifact_registry_images_fail(self) -> None:
+        ar_images = [
+            # Residual image matching released service/SHA even if fresh
+            {
+                "package": "asia-northeast1-docker.pkg.dev/xworktech-canary/serverless/billing-service",
+                "version": "sha256:" + "a" * 64,
+                "tags": ["canary-deadbeef"],
+                "updateTime": "2025-12-25T08:00:00Z",
+            },
+            # Aged (>60m) canary image for another service
+            {
+                "package": "asia-northeast1-docker.pkg.dev/xworktech-canary/serverless/console",
+                "version": "sha256:" + "b" * 64,
+                "tags": ["canary-old12345"],
+                "updateTime": "2025-12-25T06:00:00Z",
+            },
+        ]
+        res = MOD.verify_cleanup(
+            artifact_images_payload=ar_images,
+            released_service="billing-service",
+            released_sha="deadbeef",
+            now_epoch=self.now,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["findings"]), 2)
+        self.assertTrue(all(f["plane"] == "artifact-registry" for f in res["findings"]))
+        self.assertIn("residual Artifact Registry", res["findings"][0]["reason"])
+        self.assertIn("60m hard ceiling", res["findings"][1]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
